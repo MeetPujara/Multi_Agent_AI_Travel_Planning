@@ -4,6 +4,20 @@ from datetime import datetime
 from langchain_core.messages import HumanMessage
 from main import app
 
+import re
+
+def _query_has_departure(q: str) -> bool:
+    """Return True if the query mentions a departure city."""
+    patterns = [
+        r"\bfrom\s+[A-Za-z][A-Za-z .'-]+",
+        r"\bdeparture\s+city\s*:\s*[A-Za-z][A-Za-z .'-]+",
+        r"\bdepart(?:ing)?\s+from\s+[A-Za-z][A-Za-z .'-]+",
+    ]
+    for p in patterns:
+        if re.search(p, q, re.IGNORECASE):
+            return True
+    return False
+
 st.set_page_config(
     page_title="AI Travel Booking System",
     page_icon="✈️",
@@ -305,11 +319,11 @@ with st.sidebar:
     st.markdown("<div class='sidebar-title'>🌍 AI Travel Planner</div>", unsafe_allow_html=True)
     st.markdown("---")
 
-    thread_id = st.text_input("👤 User ID", value="aarohi_user",
+    thread_id = st.text_input("👤 User Name", value="Meet",
                               help="Your session ID — keeps travel history across queries")
 
     st.markdown("<div class='sidebar-title'>Powered by</div>", unsafe_allow_html=True)
-    for tech in ["🔗 LangGraph", "🧠 Groq · LLaMA 3.3 70B", "🐘 PostgreSQL", "🔍 Tavily Search", "✈️ AviationStack"]:
+    for tech in ["🔗 LangGraph", "🧠 Groq · openai/gpt-oss-120b", "🐘 PostgreSQL", "🔍 Tavily Search", "✈️ AviationStack"]:
         st.markdown(f"<div class='sidebar-chip'>{tech}</div>", unsafe_allow_html=True)
 
     st.markdown("<div class='sidebar-title'>Agent Pipeline</div>", unsafe_allow_html=True)
@@ -352,6 +366,14 @@ for col, (name, img_url) in zip(cols, DESTINATIONS):
 
 st.markdown("<br>", unsafe_allow_html=True)
 
+# ── Session state for departure-city popup ──
+if "awaiting_departure" not in st.session_state:
+    st.session_state.awaiting_departure = False
+if "original_query" not in st.session_state:
+    st.session_state.original_query = ""
+if "pipeline_query" not in st.session_state:
+    st.session_state.pipeline_query = None
+
 # ── Input ─────────────────────────────────────────────────────────────────────
 st.markdown("<div class='input-label'>🗺️ Describe your trip</div>", unsafe_allow_html=True)
 
@@ -384,112 +406,146 @@ AGENT_META = {
 if generate:
     if not user_query.strip():
         st.warning("Please describe your trip first.")
+    elif not _query_has_departure(user_query):
+        # Remember the query and ask for the departure city
+        st.session_state.awaiting_departure = True
+        st.session_state.original_query = user_query
+        st.session_state.pipeline_query = None
     else:
-        config = {"configurable": {"thread_id": thread_id}}
-        collected = {"flight_results": "", "hotel_results": "",
-                     "itinerary": "", "final_response": "", "llm_calls": 0}
+        st.session_state.pipeline_query = user_query
+        st.session_state.awaiting_departure = False
 
-        st.markdown("---")
-        st.markdown("<div class='sec-head'><span>🤖 Agent Pipeline — Live</span></div>",
-                    unsafe_allow_html=True)
+# ── Departure-city popup (shown only when needed) ──
+if st.session_state.awaiting_departure:
+    st.markdown("<br>", unsafe_allow_html=True)
+    with st.form("departure_form"):
+        st.info(
+            "🛫 **We need your departure city** to find the best flights for you. "
+            "Please tell us where you'll be flying from."
+        )
+        dep_city = st.text_input(
+            "Departure City",
+            placeholder="e.g. Mumbai, Delhi, Bengaluru, or BLR",
+        )
+        submitted = st.form_submit_button(
+            "✅ Continue with this city", use_container_width=True
+        )
+        if submitted and dep_city.strip():
+            st.session_state.pipeline_query = (
+                f"{st.session_state.original_query} from {dep_city.strip()}"
+            )
+            st.session_state.awaiting_departure = False
+            st.rerun()
+        elif submitted and not dep_city.strip():
+            st.warning("Please enter a departure city to continue.")
 
-        for chunk in app.stream(
-            {
-                "messages": [HumanMessage(content=user_query)],
-                "user_query": user_query,
-                "flight_results": "",
-                "hotel_results": "",
-                "itinerary": "",
-                "llm_calls": 0,
-            },
-            config=config,
-            stream_mode="updates",
-        ):
-            for node_name, state_update in chunk.items():
-                icon, label = AGENT_META.get(node_name, ("🔧", node_name))
+# ── Run the agent pipeline ──
+query_to_run = st.session_state.pipeline_query
+if query_to_run:
+    config = {"configurable": {"thread_id": thread_id}}
+    collected = {
+        "flight_results": "", "hotel_results": "",
+        "itinerary": "", "final_response": "", "llm_calls": 0,
+    }
 
-                with st.status(f"{icon}  {label}", state="complete", expanded=True):
-                    if node_name == "flight_agent":
-                        text = state_update.get("flight_results", "")
-                        collected["flight_results"] = text
-                        st.markdown(text or "_No flight data returned._")
+    st.markdown("---")
+    st.markdown(
+        "<div class='sec-head'><span>🤖 Agent Pipeline — Live</span></div>",
+        unsafe_allow_html=True,
+    )
 
-                    elif node_name == "hotel_agent":
-                        text = state_update.get("hotel_results", "")
-                        collected["hotel_results"] = text
-                        st.markdown(text or "_No hotel data returned._")
+    for chunk in app.stream(
+        {
+            "messages": [HumanMessage(content=query_to_run)],
+            "user_query": query_to_run,
+            "flight_results": "",
+            "hotel_results": "",
+            "itinerary": "",
+            "llm_calls": 0,
+        },
+        config=config,
+        stream_mode="updates",
+    ):
+        for node_name, state_update in chunk.items():
+            icon, label = AGENT_META.get(node_name, ("🔧", node_name))
+            with st.status(f"{icon}  {label}", state="complete", expanded=True):
+                if node_name == "flight_agent":
+                    text = state_update.get("flight_results", "")
+                    collected["flight_results"] = text
+                    st.markdown(text or "_No flight data returned._")
+                elif node_name == "hotel_agent":
+                    text = state_update.get("hotel_results", "")
+                    collected["hotel_results"] = text
+                    st.markdown(text or "_No hotel data returned._")
+                elif node_name == "itinerary_agent":
+                    text = state_update.get("itinerary", "")
+                    collected["itinerary"] = text
+                    st.markdown(text or "_No itinerary generated._")
+                elif node_name == "final_agent":
+                    msgs = state_update.get("messages", [])
+                    text = msgs[-1].content if msgs else ""
+                    collected["final_response"] = text
+                    st.markdown(text or "_No final response._")
+                collected["llm_calls"] = state_update.get(
+                    "llm_calls", collected["llm_calls"]
+                )
 
-                    elif node_name == "itinerary_agent":
-                        text = state_update.get("itinerary", "")
-                        collected["itinerary"] = text
-                        st.markdown(text or "_No itinerary generated._")
+    # Metrics
+    st.markdown(f"""
+    <div class="metric-row">
+        <div class="metric-box"><div class="metric-val">4</div><div class="metric-lbl">Agents Run</div></div>
+        <div class="metric-box"><div class="metric-val">{collected['llm_calls']}</div><div class="metric-lbl">LLM Calls</div></div>
+        <div class="metric-box"><div class="metric-val">✅</div><div class="metric-lbl">Status</div></div>
+    </div>
+    """, unsafe_allow_html=True)
 
-                    elif node_name == "final_agent":
-                        msgs = state_update.get("messages", [])
-                        text = msgs[-1].content if msgs else ""
-                        collected["final_response"] = text
-                        st.markdown(text or "_No final response._")
+    # Final plan card
+    if collected["final_response"]:
+        st.markdown(
+            "<div class='sec-head'><span>🧠 Final Travel Plan</span></div>",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            f"<div class='final-card'>{collected['final_response']}</div>",
+            unsafe_allow_html=True,
+        )
 
-                    collected["llm_calls"] = state_update.get("llm_calls", collected["llm_calls"])
+    # Save
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"travel_plan_{timestamp}.md"
+    save_dir = os.path.join(os.path.dirname(__file__), "travel_plans")
+    os.makedirs(save_dir, exist_ok=True)
+    file_content = f"""# Travel Plan
+Query: {query_to_run}
+Generated: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+User ID: {thread_id}
 
-        # Metrics
-        st.markdown(f"""
-        <div class="metric-row">
-            <div class="metric-box"><div class="metric-val">4</div><div class="metric-lbl">Agents Run</div></div>
-            <div class="metric-box"><div class="metric-val">{collected['llm_calls']}</div><div class="metric-lbl">LLM Calls</div></div>
-            <div class="metric-box"><div class="metric-val">✅</div><div class="metric-lbl">Status</div></div>
-        </div>
-        """, unsafe_allow_html=True)
-
-        # Final plan card
-        if collected["final_response"]:
-            st.markdown("<div class='sec-head'><span>🧠 Final Travel Plan</span></div>",
-                        unsafe_allow_html=True)
-            st.markdown(f"<div class='final-card'>{collected['final_response']}</div>",
-                        unsafe_allow_html=True)
-
-        # Save
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"travel_plan_{timestamp}.md"
-        save_dir = os.path.join(os.path.dirname(__file__), "travel_plans")
-        os.makedirs(save_dir, exist_ok=True)
-
-        file_content = f"""# Travel Plan
-**Query:** {user_query}
-**Generated:** {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-**User ID:** {thread_id}
-
----
-
-## ✈️ Flight Information
+✈️ Flight Information
 {collected['flight_results'] or 'N/A'}
 
----
-
-## 🏨 Hotel Information
+🏨 Hotel Information
 {collected['hotel_results'] or 'N/A'}
 
----
-
-## 🗓️ Itinerary
+🗓️ Itinerary
 {collected['itinerary'] or 'N/A'}
 
----
-
-## 🧠 Final Travel Plan
+🧠 Final Travel Plan
 {collected['final_response'] or 'N/A'}
 
----
-*LLM Calls: {collected['llm_calls']}*
-"""
-        with open(os.path.join(save_dir, filename), "w", encoding="utf-8") as f:
-            f.write(file_content)
+LLM Calls: {collected['llm_calls']}"""
 
-        dl_col, info_col = st.columns([1, 3])
-        with dl_col:
-            st.download_button("⬇️ Download Plan", data=file_content,
-                               file_name=filename, mime="text/markdown",
-                               use_container_width=True)
-        with info_col:
-            st.markdown(f"<div class='save-bar'>📁 Auto-saved → <code>travel_plans/{filename}</code></div>",
-                        unsafe_allow_html=True)
+    with open(os.path.join(save_dir, filename), "w", encoding="utf-8") as f:
+        f.write(file_content)
+
+    dl_col, info_col = st.columns([1, 3])
+    with dl_col:
+        st.download_button(
+            "⬇️ Download Plan", data=file_content,
+            file_name=filename, mime="text/markdown",
+            use_container_width=True,
+        )
+    with info_col:
+        st.markdown(
+            f"<div class='save-bar'>📁 Auto-saved → <code>travel_plans/{filename}</code></div>",
+            unsafe_allow_html=True,
+        )
