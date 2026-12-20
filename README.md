@@ -21,7 +21,7 @@ The system uses 4 AI agents that work together to plan a complete trip automatic
 - LangGraph
 - LangChain
 - Groq
-- Llama 3.3 70B
+- openai/gpt-oss-120b
 - PostgreSQL
 - Streamlit
 - Tavily API
