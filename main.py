@@ -33,7 +33,8 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 
 # LLM
 llm = ChatGroq(
-    model="llama-3.3-70b-versatile"
+    model="openai/gpt-oss-120b",
+    temperature=0.5
 )
 
 # State
@@ -72,22 +73,20 @@ def hotel_agent(state: TravelState):
 
 # Itinerary Agent
 def itinerary_agent(state: TravelState):
-
     prompt = f"""
-    Create a travel itinerary.
-    User Query:
-    {state['user_query']}
+Create a travel itinerary.
+User Query:
+{state['user_query']}
+Flight Results:
+{state['flight_results']}
+Hotel Results:
+{state['hotel_results']}
 
-    Flight Results:
-    {state['flight_results']}
-
-    Hotel Results:
-    {state['hotel_results']}
-    """
-
+IMPORTANT: Keep your response concise and under 400 words. Focus on the key details only.
+"""
     response = llm.invoke([
         SystemMessage(
-            content="You are an expert travel planner"
+            content="You are an expert travel planner. Be concise and direct."
         ),
         HumanMessage(content=prompt)
     ])
@@ -100,20 +99,15 @@ def itinerary_agent(state: TravelState):
 
 # Final Response Agent
 def final_agent(state: TravelState):
-
     final_prompt = f"""
-    Generate final travel response.
-
-    Flights:
-    {state['flight_results']}
-
-    Hotels:
-    {state['hotel_results']}
-
-    Itinerary:
-    {state['itinerary']}
-    """
-
+Generate final travel response.
+Flights:
+{state['flight_results']}
+Hotels:
+{state['hotel_results']}
+Itinerary:
+{state['itinerary']}
+"""
     response = llm.invoke([
         HumanMessage(content=final_prompt)
     ])
@@ -138,12 +132,18 @@ graph.add_edge("itinerary_agent", "final_agent")
 graph.add_edge("final_agent", END)
 
 
-# Persistent connection so both CLI and Streamlit can share the compiled app
-_conn = psycopg.connect(DATABASE_URL)
+
+# Persistent connection for LangGraph PostgreSQL checkpointer
+_conn = psycopg.connect(
+    DATABASE_URL,
+    autocommit=True
+)
+
 checkpointer = PostgresSaver(_conn)
 checkpointer.setup()
 
 app = graph.compile(checkpointer=checkpointer)
+
 
 
 if __name__ == "__main__":
