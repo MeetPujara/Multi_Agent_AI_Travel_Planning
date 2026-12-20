@@ -1,3 +1,7 @@
 .env
 langgraph_env
-documents
+Video_Files
+Youtube_Video
+.agents
+.claude
+__pycache__
